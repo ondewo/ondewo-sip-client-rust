@@ -17,9 +17,9 @@
 //! Every ONDEWO SIP client implements the same release contract, so the release driver in
 //! ondewo-sip-api can treat all of them alike: a read-only `release_preflight` first, the build
 //! and the whole suite before anything is committed, a commit that cannot fail silently, and a
-//! `release_verify` that only passes once the registry serves the version. crates.io is published
-//! by `.github/workflows/release.yml` from the tag, so here push, branch and tag come right before
-//! that publish, and the recipe WAITS for it before it says the release is finished.
+//! `release_verify` that only passes once the registry serves the version. The whole release runs
+//! on the release host: after push, branch and tag, `release_publish` uploads the tagged commit to
+//! crates.io, waits until crates.io serves it and only then creates the GitHub release.
 
 const MAKEFILE: &str = include_str!("../Makefile");
 
@@ -70,21 +70,20 @@ fn position(lines: &[&str], needle: &str) -> usize {
 #[test]
 fn the_release_runs_its_steps_in_the_contract_order() {
     let release: Vec<&str> = recipe("release");
-    let steps: [&str; 12] = [
+    let steps: [&str; 11] = [
         "$(MAKE) release_preflight",
         "$(MAKE) build",
         "$(MAKE) release_tests",
         "git add ",
         "git commit",
+        "$(MAKE) check_release_tree_clean",
         "git push\t",
         "$(MAKE) create_release_branch",
         "$(MAKE) create_release_tag",
-        "$(MAKE) release_verify_crate",
-        "$(MAKE) build_gh_release",
-        "$(MAKE) release_verify",
+        "$(MAKE) release_publish",
         "Release Finished",
     ];
-    // Three steps are matched by how their line ENDS (`$(MAKE) build` is also the start of
+    // Two steps are matched by how their line ENDS (`$(MAKE) build` is also the start of
     // `$(MAKE) build_gh_release`), the others by a unique substring.
     let positions: Vec<usize> = steps
         .iter()
@@ -97,10 +96,6 @@ fn the_release_runs_its_steps_in_the_contract_order() {
                 .iter()
                 .position(|line| line.ends_with("$(MAKE) build"))
                 .expect("release builds"),
-            "$(MAKE) release_verify" => release
-                .iter()
-                .position(|line| line.trim() == "$(MAKE) release_verify")
-                .expect("release ends with release_verify"),
             _ => position(&release, step),
         })
         .collect();
@@ -120,9 +115,49 @@ fn the_release_runs_its_steps_in_the_contract_order() {
 }
 
 #[test]
+fn the_publish_uploads_the_tag_and_announces_it_last() {
+    let publish: Vec<&str> = recipe("release_publish");
+    let steps: [&str; 5] = [
+        "git rev-parse HEAD",
+        "$(MAKE) publish_crate",
+        "$(MAKE) release_verify_crate",
+        "$(MAKE) build_gh_release",
+        "$(MAKE) release_verify",
+    ];
+    // `$(MAKE) release_verify` is also the start of `$(MAKE) release_verify_crate`.
+    let positions: Vec<usize> = steps
+        .iter()
+        .map(|step| match *step {
+            "$(MAKE) release_verify" => publish
+                .iter()
+                .position(|line| line.trim() == "$(MAKE) release_verify")
+                .expect("release_publish ends with release_verify"),
+            _ => position(&publish, step),
+        })
+        .collect();
+    for (pair, window) in positions.windows(2).enumerate() {
+        assert!(
+            window[0] < window[1],
+            "`{}` must come before `{}`",
+            steps[pair],
+            steps[pair + 1]
+        );
+    }
+    let upload: &str = publish[position(&publish, "$(MAKE) publish_crate")];
+    assert!(
+        upload.contains("env -u GITHUB_GH_TOKEN"),
+        "cargo publish must not see the GitHub token: {upload}"
+    );
+    let crate_upload: String = recipe("publish_crate").join("\n");
+    assert!(crate_upload.contains("${CARGO_PUBLISH} publish --locked"));
+    assert!(!crate_upload.contains("--allow-dirty"));
+}
+
+#[test]
 fn no_release_step_can_fail_silently() {
     for target in [
         "release",
+        "release_publish",
         "release_preflight",
         "release_preflight_checks",
         "release_tests",
@@ -178,9 +213,11 @@ fn the_preflight_is_read_only_and_checks_everything_first() {
     let credentials: String = recipe("check_release_credentials").join("\n");
     assert!(credentials.contains("--jq .permissions.push"));
     assert!(credentials.contains("test \"$$push\" = \"true\""));
-    assert!(credentials.contains("secret list"));
-    assert!(credentials.contains("grep -Fxq CARGO_REGISTRY_TOKEN"));
     assert!(credentials.contains("https://crates.io/api/v1/me"));
+    assert!(
+        !credentials.contains("secret list"),
+        "no credential lives in GitHub, so the preflight asks for none there"
+    );
     for line in recipe("release_preflight")
         .iter()
         .chain(recipe("release_preflight_checks").iter())
@@ -231,9 +268,10 @@ fn the_release_only_finishes_once_crates_io_serves_the_version() {
     assert!(verify.contains("--json body"));
     assert!(verify.contains("$(MAKE) release_verify_crate"));
     let crate_check: String = recipe("release_verify_crate").join("\n");
-    assert!(crate_check.contains("--workflow release.yml"));
-    assert!(crate_check.contains("run watch"));
-    assert!(crate_check.contains("--exit-status"));
+    assert!(
+        !crate_check.contains("run watch"),
+        "nothing is published by a workflow"
+    );
     assert!(crate_check.contains("${CRATES_IO_VERSION_URL}"));
     assert!(crate_check.contains("-A \"${CRATES_IO_USER_AGENT}\""));
     assert!(crate_check.contains("${VERIFY_ATTEMPTS}"));
@@ -354,7 +392,7 @@ fn a_dry_run_never_clones_or_loads_credentials() {
     assert!(MAKEFILE.contains("\nSUBMAKE=$(MAKE)\n"));
     for target in [
         "ondewo_release",
-        "ondewo_publish_crate",
+        "ondewo_release_publish",
         "release_preflight",
         "release_verify",
     ] {

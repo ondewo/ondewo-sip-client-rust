@@ -402,7 +402,9 @@ hand-written usage snippet therefore lives in `examples/`, where `cargo test` st
 
 ## Release
 
-Releases are cut from the `Makefile`. Bump `ONDEWO_SIP_VERSION`, add the matching
+A release runs entirely on the release host, driven by the `Makefile`. CI
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) only tests and lints: it never packages,
+publishes or reads a secret. Bump `ONDEWO_SIP_VERSION`, add the matching
 `## Release ONDEWO SIP Rust Client <version>` section to `RELEASE.md`, then:
 
 ```bash
@@ -411,40 +413,43 @@ make ondewo_release
 
 The host needs only `docker`, `make`, `git`, `perl` and `curl`. `cargo`, `rustfmt`, `pre-commit`
 and `gh` are used from the host when present and otherwise run in pinned images: the official rust
-image (by version and digest) and `Dockerfile.release-tools` (gh by version and sha256, pre-commit
-by version), which is built only when needed and from stdin, without a build context.
+image (by version and digest; for `rustfmt` with the rustfmt component added, which the official
+image lacks) and `Dockerfile.release-tools` (gh by version and sha256, pre-commit by version); both
+derived images are built only when needed and from stdin, without a build context.
 
 What happens, in order (`tests/release_process.rs` pins it):
 
 1. `spc` - the version must not exist yet: no `release/<version>` branch and no `<version>` tag,
    on origin (`git ls-remote --exit-code`, exact ref names) or locally, and no
    `ondewo-sip-client <version>` on crates.io.
-1. The credentials are read from the `ondewo-devops-accounts` repository - from
+1. The two credentials, `GITHUB_GH_TOKEN` (`account_github.env`) and `CARGO_REGISTRY_TOKEN`
+   (`account_cargo.env`, a crates.io token with the **publish-update** scope), are read from the
+   `ondewo-devops-accounts` repository, the only place they live - from
    `DEVOPS_ACCOUNT_DIR` when the release driver hands in its own clone, otherwise from a fresh
    clone in a `mktemp -d` directory outside this repository - and that clone is **deleted before
    the release starts** (and on every failure, by a trap). The tokens live only in the
    environment of that one shell.
 1. `release_preflight` (read-only, `make release_preflight` runs it alone): the host tools; `spc`;
    a non-empty `RELEASE.md` section whose heading matches exactly (`9.1.1` never selects `9.1.10`);
-   `GITHUB_GH_TOKEN` can push to this repository (`gh api … --jq .permissions.push` is `true`); the
-   Actions secret `CARGO_REGISTRY_TOKEN` that the release workflow publishes with exists (GitHub
-   never reveals a secret's value, so this proves presence only); and the devops crates.io token
-   authenticates (`/api/v1/me` answers a live API token with *"this action can only be performed
-   on the crates.io website"* and a revoked one with *"authentication failed"* - it does not prove
-   the token's scopes). A failure here leaves no commit, branch, tag or package behind.
+   `GITHUB_GH_TOKEN` can push to this repository (`gh api … --jq .permissions.push` is `true`); and
+   the crates.io token authenticates (`/api/v1/me` answers a live API token with *"this action can
+   only be performed on the crates.io website"* and a revoked one with *"authentication failed"* -
+   it does not prove the token's scopes). A failure here leaves no commit, branch, tag or package
+   behind.
 1. `make build` and `make release_tests` - the whole suite: `cargo test --all-targets --locked`,
    `check_build`, `cargo_fmt_check`, `cargo_doc`, `publish_crate_dry_run` and the pre-commit
    hooks. Neither step sees a credential (`WITHOUT_CREDENTIALS`), so no token reaches cargo, a
    build script, a test or a hook.
-1. The release commit (only when something is staged; a commit that fails stops the release),
+1. The release commit (only when something is staged; a commit that fails stops the release), a
+   check that nothing was left uncommitted (`cargo publish` uploads only a committed tree),
    `git push`, the `release/<version>` branch and the `<version>` tag.
-1. crates.io is published by `.github/workflows/release.yml`, which the tag push starts (see
-   below). `release_verify_crate` waits for that run with `gh run watch --exit-status` and then
-   polls `https://crates.io/api/v1/crates/ondewo-sip-client/<version>` until it serves the version
-   (20 x 30 s).
-1. The GitHub release, with the `RELEASE.md` section as its body, then `release_verify`: the tag is
-   on origin, the release body is non-empty and the crate is served. Only then does the recipe
-   print *Release Finished*.
+1. `release_publish`: `publish_crate` uploads the tagged commit with `cargo publish --locked`
+   (built against the committed `Cargo.lock`; the GitHub token is removed from its environment),
+   then `release_verify_crate` polls `https://crates.io/api/v1/crates/ondewo-sip-client/<version>`
+   until crates.io serves the version (20 x 30 s).
+1. The GitHub release - last, so that one only exists for a complete release - with the
+   `RELEASE.md` section as its body, then `release_verify`: the tag is on origin, the release body
+   is non-empty and the crate is served. Only then does the recipe print *Release Finished*.
 
 `gh` is authenticated per call with `GH_TOKEN`; nothing is ever written to `~/.config/gh`.
 `make release_verify` is read-only and can be run against any published version.
@@ -453,33 +458,24 @@ What happens, in order (`tests/release_process.rs` pins it):
 the environment lacks from that directory into its own shell, e.g.
 `make release_verify ONDEWO_SIP_VERSION=5.5.0 DEVOPS_ACCOUNT_DIR=/abs/path/to/ondewo-devops-accounts`.
 
-### Publishing to crates.io
+### When a release stops after its tag push
 
-The upload is **not** done on the release host. Pushing the release tag starts
-[`.github/workflows/release.yml`](.github/workflows/release.yml), which asserts that the tag
-matches the version in `Cargo.toml` and that the generated stubs are committed, builds and tests
-the tagged commit, re-runs the packaging dry run and only then runs `make publish_crate` with the
-`CARGO_REGISTRY_TOKEN` repository secret. Keeping the single upload there is deliberate: a second
-publisher inside `make release` would race the workflow, and the loser would die on *crate version
-already uploaded*. `make release` waits for that run, so a red run fails the release.
-
-The workflow refuses to start work when the secret is unset, rather than reaching the upload with
-an empty token. Two operator tasks are therefore one-time prerequisites:
-
-* an API token from <https://crates.io/settings/tokens> with the **publish-new** and
-  **publish-update** scopes, stored as the repository secret `CARGO_REGISTRY_TOKEN` under
-  *Settings → Secrets and variables → Actions*,
-* the same token in `account_cargo.env` of the `ondewo-devops-accounts` repository, which the
-  preflight probes and the manual fallback uploads with.
-
-That fallback is:
+The crates.io token's publish-update scope is first proven by the upload itself, which runs after
+the tag is out, and a crates.io or GitHub outage can stop a release there too. `spc` then refuses
+to run `make ondewo_release` again, because the branch and the tag exist. Fix the cause, then run
+this in the checkout the release left behind (at the tag), or in a fresh clone of the release tag:
 
 ```bash
-make ondewo_publish_crate   # publish_crate with the token from devops-accounts (clone deleted first)
+make ondewo_release_publish   # release_publish with the devops-accounts credentials (clone deleted first)
 ```
 
-Everything about the release except the upload itself is exercised without any credential, both
-locally and on every CI push:
+It is the same code path as the end of `make release`, and it can be run again: a version crates.io
+already has is skipped, not uploaded twice. When only `release_verify` failed, `make release_verify`
+alone is enough.
+
+### Checking the packaging without releasing
+
+The whole packaging path except the upload runs without any credential:
 
 ```bash
 make check_crate_metadata     # the manifest fields crates.io requires

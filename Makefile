@@ -17,15 +17,15 @@
 # 1 - Update the version number (ONDEWO_SIP_VERSION below)
 # 2 - Update RELEASE.md
 # 3 - make build
-# -------------- Release Process Steps (make ondewo_release) --------------
+# -------------- Release Process Steps (make ondewo_release, all of it local) --------------
 # 1 - spc: the version is neither a release branch / tag (origin and local) nor on crates.io
 # 2 - load the credentials from devops-accounts, then DELETE that clone before anything runs
 # 3 - release_preflight: host tools, spc, RELEASE.md section, credentials valid (read-only)
 # 4 - build + the whole test suite, without any credential in their environment
-# 5 - release commit, push, release branch, release tag
-# 6 - crates.io: .github/workflows/release.yml publishes from the tag; release_verify_crate waits
-#     for that run and for crates.io to serve the version
-# 7 - GitHub release, then release_verify (tag, non-empty release body, crate served)
+# 5 - release commit, check that it carries the whole tree, push, release branch, release tag
+# 6 - release_publish: crates.io upload of the tagged commit, wait until crates.io serves it
+# 7 - GitHub release - LAST, so that it only exists for a complete release - then release_verify
+#     (tag, non-empty release body, crate served)
 
 ########################################################
 # 		Variables
@@ -72,11 +72,15 @@ PROTO_OUTPUT_DIR=.proto-output
 #   RUST_IMAGE                - the official rust image, by version AND digest
 #   Dockerfile.release-tools  - gh (pinned version, sha256-checked) + pre-commit (pinned), built
 #                               from stdin (no build context) and tagged by the Dockerfile's hash
+#   RUSTFMT_IMAGE             - RUST_IMAGE plus the rustfmt component, which the official image lacks
+#                               (its toolchain is the minimal profile), built from stdin and tagged
+#                               by the hash of RUST_IMAGE
 RUST_IMAGE=rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
 RELEASE_TOOLS_IMAGE=ondewo-sip-client-rust-release-tools:$(shell sha256sum Dockerfile.release-tools 2>/dev/null | cut -c1-16)
+RUSTFMT_IMAGE=ondewo-sip-client-rust-rustfmt:$(shell printf '%s' '${RUST_IMAGE}' | sha256sum | cut -c1-16)
 DOCKER_AS_ME=docker run --rm --user $(shell id -u):$(shell id -g) -e HOME=/tmp -v $(CURDIR):/work -w /work
 CARGO_IN_DOCKER=${DOCKER_AS_ME} -e CARGO_HOME=/work/target/docker-cargo-home ${RUST_IMAGE} cargo
-RUSTFMT_IN_DOCKER=${DOCKER_AS_ME} ${RUST_IMAGE} rustfmt
+RUSTFMT_IN_DOCKER=${DOCKER_AS_ME} ${RUSTFMT_IMAGE} rustfmt
 PRE_COMMIT_IN_DOCKER=${DOCKER_AS_ME} -e PRE_COMMIT_HOME=/work/target/docker-pre-commit-home ${RELEASE_TOOLS_IMAGE} pre-commit
 # -i so `--notes-file -` can read the notes from stdin; -e GH_TOKEN forwards the variable by NAME,
 # so the token never reaches docker's argv.
@@ -294,10 +298,10 @@ coverage: ## Line coverage of the HAND-WRITTEN sources, gated at COVERAGE_MIN_LI
 		--ignore-filename-regex '${COVERAGE_EXCLUDE_REGEX}' \
 		--fail-under-lines ${COVERAGE_MIN_LINES}
 
-cargo_fmt: ## Format the hand-written sources (src/api is generated and never hand-formatted)
+cargo_fmt: rustfmt_image ## Format the hand-written sources (src/api is generated and never hand-formatted)
 	${RUSTFMT} --edition 2021 `find src tests examples -name "*.rs" -not -path "src/api/*"`
 
-cargo_fmt_check: ## Check the formatting of the hand-written sources without changing them (as CI does)
+cargo_fmt_check: rustfmt_image ## Check the formatting of the hand-written sources without changing them (as CI does)
 	${RUSTFMT} --check --edition 2021 `find src tests examples -name "*.rs" -not -path "src/api/*"`
 
 cargo_doc: ## Build the crate documentation
@@ -336,7 +340,7 @@ release: ## Automate the entire release process (run it through `make ondewo_rel
 # commit, no branch, no tag and nothing on crates.io.
 	$(MAKE) release_preflight
 # Build and the WHOLE suite run before anything is committed or pushed - a red suite must never
-# reach a tag, and the tag push is what publishes to crates.io. Neither sees a credential.
+# reach a tag or crates.io. Neither sees a credential.
 	${WITHOUT_CREDENTIALS} $(MAKE) build
 	${WITHOUT_CREDENTIALS} $(MAKE) release_tests
 	git add Cargo.toml Cargo.lock src Makefile README.md RELEASE.md tests ${ONDEWO_PROTO_COMPILER_DIR} ${ONDEWO_SIP_API_DIR}
@@ -344,18 +348,33 @@ release: ## Automate the entire release process (run it through `make ondewo_rel
 # Commit only when something is staged (a re-run after a commit has nothing new); a commit that
 # FAILS with something staged stops the release.
 	git diff --cached --quiet || git commit --no-verify -m "PREPARING FOR RELEASE ${ONDEWO_SIP_VERSION}"
-# crates.io is published by .github/workflows/release.yml FROM THE TAG, so push, release branch and
-# tag come right before the publish step; a second publisher here would race that workflow and
-# the loser would die on "crate version already uploaded".
+	$(MAKE) check_release_tree_clean
 	git push
 	$(MAKE) create_release_branch
 	$(MAKE) create_release_tag
-# Wait for the release workflow of the tag to succeed and for crates.io to SERVE the version
-# before anything announces the release.
+	$(MAKE) release_publish
+	@echo "Release Finished"
+
+release_publish: ## The post-push half of `release`: crates.io upload, crates.io serving it, GitHub release, release_verify (needs both tokens)
+# The GitHub release comes after crates.io serves the version, so that it only exists for a complete
+# release. The upload is irreversible, so when ondewo_release_publish resumes, this first proves that
+# HEAD is the release tag and not some later commit of master. cargo publish gets the crates.io token
+# only, never the GitHub one.
+	@test "`git rev-parse HEAD`" = "`git rev-parse -q --verify '${ONDEWO_SIP_VERSION}^{commit}'`" || { echo "$(RED)[ERROR]$(NC) HEAD is not the release tag ${ONDEWO_SIP_VERSION} - run this in the checkout the release left behind or in a clone of that tag; nothing was uploaded"; exit 1; }
+	env -u GITHUB_GH_TOKEN -u GH_TOKEN -u GITHUB_TOKEN $(MAKE) publish_crate
 	$(MAKE) release_verify_crate
 	$(MAKE) build_gh_release
 	$(MAKE) release_verify
-	@echo "Release Finished"
+
+check_release_tree_clean: ## Fail unless the working tree is fully committed - cargo publish uploads only a committed tree
+# `release` runs this between its commit and its first push. `cargo publish` refuses a crate with
+# uncommitted changes, and in `release` it runs only AFTER the tag push - so anything the build or
+# the pre-commit hooks changed outside the `git add` list of `release` has to stop the release
+# here, while origin is untouched. Submodule working trees are ignored (the crate excludes both
+# submodules); a changed submodule COMMIT is not.
+	@dirty=`git status --porcelain --ignore-submodules=dirty`; \
+	test -z "$$dirty" || { echo "$(RED)[ERROR]$(NC) the release commit left these changes behind - nothing has been pushed:"; echo "$$dirty"; exit 1; }
+	@echo "$(GREEN)[SUCCESS]$(NC) The release commit carries the whole working tree"
 
 release_preflight: ## Read-only: fail before anything is built, committed or pushed (tools, version, notes, credentials)
 	@$(LOAD_DEVOPS_CREDENTIALS); $(SUBMAKE) --no-print-directory release_preflight_checks
@@ -380,6 +399,7 @@ check_host_tools: ## The host tools a release needs; cargo, rustfmt, pre-commit 
 		else echo "$(BLUE)[INFO]$(NC) $$tool: not on the host - runs in a pinned docker image"; fi; \
 	done
 	$(MAKE) release_tools_image
+	$(MAKE) rustfmt_image
 	@echo "$(GREEN)[SUCCESS]$(NC) Every tool the release needs is available"
 
 release_tools_image: ## Build the pinned gh + pre-commit image, only when one of them is missing on the host
@@ -387,6 +407,12 @@ release_tools_image: ## Build the pinned gh + pre-commit image, only when one of
 	if docker image inspect ${RELEASE_TOOLS_IMAGE} >/dev/null 2>&1; then exit 0; fi; \
 	echo "$(BLUE)[INFO]$(NC) Building ${RELEASE_TOOLS_IMAGE} from Dockerfile.release-tools ..."; \
 	docker build -t ${RELEASE_TOOLS_IMAGE} - < Dockerfile.release-tools
+
+rustfmt_image: ## Build RUST_IMAGE plus the rustfmt component, only when rustfmt is missing on the host
+	@if command -v rustfmt >/dev/null 2>&1; then exit 0; fi; \
+	if docker image inspect ${RUSTFMT_IMAGE} >/dev/null 2>&1; then exit 0; fi; \
+	echo "$(BLUE)[INFO]$(NC) Building ${RUSTFMT_IMAGE} from ${RUST_IMAGE} ..."; \
+	printf 'FROM %s\nRUN rustup component add rustfmt\n' '${RUST_IMAGE}' | docker build -t ${RUSTFMT_IMAGE} -
 
 check_release_credentials: ## Read-only: every credential the release uses is present AND valid
 # Read through the SHELL ($$VAR), never through make ($(VAR)), so a token is never interpolated into
@@ -398,27 +424,18 @@ check_release_credentials: ## Read-only: every credential the release uses is pr
 	@push=`GH_TOKEN="$$GITHUB_GH_TOKEN" ${GH} api repos/${GH_REPO_SLUG} --jq .permissions.push 2>/dev/null`; \
 	test "$$push" = "true" || { echo "$(RED)[ERROR]$(NC) GITHUB_GH_TOKEN is invalid or cannot push to ${GH_REPO_SLUG} (gh api did not answer permissions.push=true)"; exit 1; }; \
 	echo "$(GREEN)[SUCCESS]$(NC) GITHUB_GH_TOKEN is valid and can push to ${GH_REPO_SLUG}"
-# 2. crates.io, as the workflow sees it: release.yml publishes with the Actions secret
-#    CARGO_REGISTRY_TOKEN. GitHub never reveals a secret's value, so this proves the secret EXISTS -
-#    not that it is valid. (Listing secrets needs admin rights on the repository.)
-	@names=`GH_TOKEN="$$GITHUB_GH_TOKEN" ${GH} secret list --repo ${GH_REPO_SLUG} --json name --jq '.[].name' 2>/dev/null` \
-		|| { echo "$(RED)[ERROR]$(NC) cannot list the Actions secrets of ${GH_REPO_SLUG} - GITHUB_GH_TOKEN needs admin rights there"; exit 1; }; \
-	printf '%s\n' "$$names" | grep -Fxq CARGO_REGISTRY_TOKEN || { echo "$(RED)[ERROR]$(NC) the Actions secret CARGO_REGISTRY_TOKEN is missing - release.yml could not publish; add it under Settings > Secrets and variables > Actions"; exit 1; }; \
-	echo "$(GREEN)[SUCCESS]$(NC) the Actions secret CARGO_REGISTRY_TOKEN exists"
-# 3. crates.io, the devops token (account_cargo.env, also what ondewo_publish_crate uploads with):
+# 2. crates.io: the devops token (account_cargo.env) that publish_crate uploads with.
 #    /api/v1/me accepts only browser sessions, so a LIVE API token is answered "this action can only
 #    be performed on the crates.io website", and a revoked or mistyped one "authentication failed".
-#    That proves the token authenticates - not its scopes, and not that it equals the Actions secret.
-#    The header goes to curl on stdin (-H @-), so the token is never on an argv.
-	@if [ -z "$$CARGO_REGISTRY_TOKEN" ] || [ "$$CARGO_REGISTRY_TOKEN" = "ENTER_HERE_YOUR_CARGO_REGISTRY_TOKEN" ]; then \
-		echo "$(YELLOW)[WARN]$(NC) CARGO_REGISTRY_TOKEN is not in the environment - only the Actions secret's presence was checked"; \
-	else \
-		answer=`printf 'Authorization: %s\n' "$$CARGO_REGISTRY_TOKEN" | curl -sS -A "${CRATES_IO_USER_AGENT}" -H @- https://crates.io/api/v1/me`; \
-		case "$$answer" in \
-			*"can only be performed on the crates.io website"*) echo "$(GREEN)[SUCCESS]$(NC) CARGO_REGISTRY_TOKEN authenticates at crates.io";; \
-			*) echo "$(RED)[ERROR]$(NC) crates.io refused CARGO_REGISTRY_TOKEN (revoked or mistyped?) - renew it in ${DEVOPS_ACCOUNT_GIT} and in the Actions secret"; exit 1;; \
-		esac; \
-	fi
+#    That proves the token authenticates - not its scopes; the upload itself is the first thing that
+#    can prove the publish-update scope, and `make ondewo_release_publish` resumes a release that
+#    stopped there. The header goes to curl on stdin (-H @-), so the token is never on an argv.
+	@test -n "$$CARGO_REGISTRY_TOKEN" -a "$$CARGO_REGISTRY_TOKEN" != "ENTER_HERE_YOUR_CARGO_REGISTRY_TOKEN" || { echo "$(RED)[ERROR]$(NC) CARGO_REGISTRY_TOKEN is not set - run 'make ondewo_release', which reads it from account_cargo.env of ${DEVOPS_ACCOUNT_GIT}"; exit 1; }
+	@answer=`printf 'Authorization: %s\n' "$$CARGO_REGISTRY_TOKEN" | curl -sS -A "${CRATES_IO_USER_AGENT}" -H @- https://crates.io/api/v1/me`; \
+	case "$$answer" in \
+		*"can only be performed on the crates.io website"*) echo "$(GREEN)[SUCCESS]$(NC) CARGO_REGISTRY_TOKEN authenticates at crates.io";; \
+		*) echo "$(RED)[ERROR]$(NC) crates.io refused CARGO_REGISTRY_TOKEN (revoked or mistyped?) - renew it in ${DEVOPS_ACCOUNT_GIT}"; exit 1;; \
+	esac
 
 release_verify: ## Read-only: the release is complete - tag on origin, non-empty GitHub release, crate served by crates.io
 	@$(LOAD_DEVOPS_CREDENTIALS); $(SUBMAKE) --no-print-directory release_verify_checks
@@ -432,21 +449,7 @@ release_verify_checks: ## The checks of release_verify, with the credentials alr
 	echo "$(GREEN)[SUCCESS]$(NC) the GitHub release ${ONDEWO_SIP_VERSION} has release notes"
 	$(MAKE) release_verify_crate
 
-release_verify_crate: ## Read-only: wait for the tag's release.yml run to succeed and for crates.io to serve the version
-# The run appears a few seconds after the tag push; for a tag push GitHub reports the tag as the
-# run's branch. `gh run watch --exit-status` returns at once for a finished run.
-	@run_id=""; attempt=0; \
-	while [ $$attempt -lt ${VERIFY_ATTEMPTS} ]; do \
-		attempt=$$((attempt + 1)); \
-		run_id=`GH_TOKEN="$$GITHUB_GH_TOKEN" ${GH} run list --repo ${GH_REPO_SLUG} --workflow release.yml --event push --branch "${ONDEWO_SIP_VERSION}" --limit 1 --json databaseId --jq '.[0].databaseId // empty'`; \
-		test -n "$$run_id" && break; \
-		echo "$(BLUE)[INFO]$(NC) no release.yml run for tag ${ONDEWO_SIP_VERSION} yet ($$attempt/${VERIFY_ATTEMPTS})"; sleep ${VERIFY_INTERVAL_S}; \
-	done; \
-	test -n "$$run_id" || { echo "$(RED)[ERROR]$(NC) release.yml never started for tag ${ONDEWO_SIP_VERSION}"; exit 1; }; \
-	echo "$(BLUE)[INFO]$(NC) watching release.yml run $$run_id"; \
-	GH_TOKEN="$$GITHUB_GH_TOKEN" ${GH} run watch "$$run_id" --repo ${GH_REPO_SLUG} --exit-status --interval ${VERIFY_INTERVAL_S} >/dev/null \
-		|| { echo "$(RED)[ERROR]$(NC) release.yml run $$run_id for tag ${ONDEWO_SIP_VERSION} failed: ${GH_REPO}/actions/runs/$$run_id"; exit 1; }; \
-	echo "$(GREEN)[SUCCESS]$(NC) release.yml run $$run_id succeeded"
+release_verify_crate: ## Read-only: wait for crates.io to serve the version
 	@attempt=0; \
 	while [ $$attempt -lt ${VERIFY_ATTEMPTS} ]; do \
 		attempt=$$((attempt + 1)); \
@@ -494,7 +497,8 @@ check_crate_metadata: ## Assert Cargo.toml carries everything crates.io requires
 # `cargo publish --dry-run` already rejects an empty description/license/repository and a missing
 # readme file, but it says nothing about keywords/categories (crates.io only recommends those) and
 # it cannot see the server-side size limit. Keeping the whole list in one credential-free target
-# means CI exercises every one of them on every push, instead of discovering them at release time.
+# means `release` checks every one of them (through publish_crate_dry_run in release_tests) before
+# its first push, instead of crates.io refusing the upload after the tag is out.
 	@for field in description license repository readme; do \
 		grep -Eq "^$$field = \"[^\"]+\"" Cargo.toml || { echo "$(RED)[ERROR]$(NC) Cargo.toml carries no non-empty '$$field' - crates.io refuses the upload without it"; exit 1; }; \
 	done
@@ -505,10 +509,11 @@ check_crate_metadata: ## Assert Cargo.toml carries everything crates.io requires
 		test -s "$$readme" || { echo "$(RED)[ERROR]$(NC) the readme '$$readme' declared in Cargo.toml is missing or empty - crates.io renders it as the crate page"; exit 1; }
 	@echo "$(GREEN)[SUCCESS]$(NC) Cargo.toml carries every field crates.io requires"
 
-publish_crate_dry_run: check_crate_metadata ## Credential-free run of the whole packaging path, minus the upload (this is what CI runs)
+publish_crate_dry_run: check_crate_metadata ## Credential-free run of the whole packaging path, minus the upload (release_tests runs it before the first push)
 # Everything the crates.io release does except the upload itself, and none of it needs a token.
-# --allow-dirty throughout because this also runs over a working tree with freshly generated stubs;
-# the real publish_crate deliberately has no such flag and refuses a dirty tree.
+# --allow-dirty throughout because release_tests runs this over a working tree with freshly
+# generated stubs, before the release commit; the real publish_crate deliberately has no such flag
+# and refuses a dirty tree, which is why `release` runs check_release_tree_clean before it pushes.
 #
 # First the exact file list crates.io would receive. The readme needs no assertion here: cargo
 # always packages the file named by `readme`, even against an exclude entry, and
@@ -528,14 +533,23 @@ publish_crate_dry_run: check_crate_metadata ## Credential-free run of the whole 
 		echo "$(GREEN)[SUCCESS]$(NC) $$crate_file is $$crate_bytes bytes (crates.io limit: ${CRATE_MAX_BYTES})"
 	${CARGO} publish --dry-run --allow-dirty --locked
 
-publish_crate: check_crate_metadata ## Publish the crate to crates.io (needs CARGO_REGISTRY_TOKEN)
+publish_crate: check_crate_metadata ## Publish the committed crate to crates.io, built against the committed Cargo.lock (needs CARGO_REGISTRY_TOKEN)
 # cargo reads CARGO_REGISTRY_TOKEN from the environment it was started with, so the token
 # never appears on a command line or in the build log. The guard below reads it through the SHELL
 # ($$VAR), not through make ($(VAR)), so the token is not interpolated into the recipe text either.
-	@test -n "$$CARGO_REGISTRY_TOKEN" -a "$$CARGO_REGISTRY_TOKEN" != "ENTER_HERE_YOUR_CARGO_REGISTRY_TOKEN" || { echo "$(RED)[ERROR]$(NC) CARGO_REGISTRY_TOKEN is not set - create one at https://crates.io/settings/tokens, or run 'make ondewo_publish_crate' to take it from the devops-accounts repo"; exit 1; }
-	@echo "$(BLUE)[INFO]$(NC) Publishing ondewo-sip-client ${ONDEWO_SIP_VERSION} to crates.io ..."
-	${CARGO_PUBLISH} publish --locked
-	@echo "$(GREEN)[SUCCESS]$(NC) Published to crates.io"
+# No --allow-dirty: cargo refuses a tree with uncommitted changes, so the upload is exactly the
+# tagged commit. A version crates.io already has is skipped, not uploaded again: the preflight's spc
+# proved it absent before the first push, so finding it here means an earlier release_publish
+# uploaded it and then failed - which is what makes ondewo_release_publish rerunnable.
+	@test -n "$$CARGO_REGISTRY_TOKEN" -a "$$CARGO_REGISTRY_TOKEN" != "ENTER_HERE_YOUR_CARGO_REGISTRY_TOKEN" || { echo "$(RED)[ERROR]$(NC) CARGO_REGISTRY_TOKEN is not set - run 'make ondewo_release' or 'make ondewo_release_publish', which read it from account_cargo.env of ${DEVOPS_ACCOUNT_GIT}"; exit 1; }
+	@code=`curl -sS -o /dev/null -w '%{http_code}' -A "${CRATES_IO_USER_AGENT}" "${CRATES_IO_VERSION_URL}"` || code=error; \
+	case $$code in \
+		200) echo "$(YELLOW)[WARN]$(NC) crates.io already has ${CRATE_NAME} ${ONDEWO_SIP_VERSION} - nothing to upload";; \
+		404) echo "$(BLUE)[INFO]$(NC) Publishing ${CRATE_NAME} ${ONDEWO_SIP_VERSION} to crates.io ..."; \
+			${CARGO_PUBLISH} publish --locked || exit 1; \
+			echo "$(GREEN)[SUCCESS]$(NC) Published ${CRATE_NAME} ${ONDEWO_SIP_VERSION} to crates.io";; \
+		*) echo "$(RED)[ERROR]$(NC) cannot ask crates.io about ${CRATE_NAME} ${ONDEWO_SIP_VERSION} (HTTP $$code) - nothing was uploaded"; exit 1;; \
+	esac
 
 package_crate: ## Package the crate locally (the same artifact `make publish_crate` uploads)
 	${CARGO} package --locked
@@ -563,12 +577,15 @@ ondewo_release: spc ## Release with credentials from devops-accounts repo (honou
 	fi; \
 	set -a; \
 	eval "`grep -h -E '^GITHUB_GH_TOKEN=' "$$accounts/account_github.env"`"; \
-	if [ -f "$$accounts/account_cargo.env" ]; then eval "`grep -h -E '^CARGO_REGISTRY_TOKEN=' "$$accounts/account_cargo.env"`"; fi; \
+	eval "`grep -h -E '^CARGO_REGISTRY_TOKEN=' "$$accounts/account_cargo.env"`"; \
 	set +a; \
 	if [ -n "$$owned" ]; then rm -rf "$$owned"; echo "$(BLUE)[INFO]$(NC) Deleted the devops-accounts clone"; fi; \
 	$(SUBMAKE) release
 
-ondewo_publish_crate: ## Manual crates.io fallback: publish with the token from the devops-accounts repo (honours DEVOPS_ACCOUNT_DIR)
+# Resumes a release that stopped after its tag push (an upload or GitHub release that failed): the
+# same code path as the end of `release`, run in the checkout the release left behind (at the tag)
+# or in a fresh clone of the tag. Safe to rerun: publish_crate skips a version crates.io already has.
+ondewo_release_publish: ## Resume a release that stopped after its tag push: release_publish with the devops-accounts credentials (honours DEVOPS_ACCOUNT_DIR)
 	@set -eu; \
 	owned=""; \
 	if [ -n "${DEVOPS_ACCOUNT_DIR}" ] && [ -d "${DEVOPS_ACCOUNT_DIR}" ]; then \
@@ -580,10 +597,11 @@ ondewo_publish_crate: ## Manual crates.io fallback: publish with the token from 
 		git clone --quiet --depth 1 ${DEVOPS_ACCOUNT_REPO} "$$accounts"; \
 	fi; \
 	set -a; \
+	eval "`grep -h -E '^GITHUB_GH_TOKEN=' "$$accounts/account_github.env"`"; \
 	eval "`grep -h -E '^CARGO_REGISTRY_TOKEN=' "$$accounts/account_cargo.env"`"; \
 	set +a; \
 	if [ -n "$$owned" ]; then rm -rf "$$owned"; echo "$(BLUE)[INFO]$(NC) Deleted the devops-accounts clone"; fi; \
-	$(SUBMAKE) publish_crate
+	$(SUBMAKE) release_publish
 
 spc: ## Refuse a version that already exists: release branch or tag (origin and local), or the crate version on crates.io
 # Anchored, exact ref names: `git ls-remote --exit-code` exits 2 when the ref is absent, 0 when it
