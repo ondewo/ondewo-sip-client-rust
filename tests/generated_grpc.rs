@@ -205,6 +205,7 @@ impl Sip for FakeSip {
                 status_of(StatusType::SessionStarted),
                 status_of(StatusType::Ready),
             ],
+            ..Default::default()
         }))
     }
 
@@ -298,20 +299,24 @@ impl Sip for FakeSip {
             let respond = |response| {
                 Ok(sip::SipCallAudioResponse {
                     response: Some(response),
+                    ..Default::default()
                 })
             };
             while let Some(message) = inbound.next().await {
                 let response = match message {
                     Ok(sip::SipCallAudioRequest {
                         request: Some(AudioRequest::Config(config)),
+                        ..
                     }) => respond(AudioResponse::Started(sip::SipCallAudioStarted {
                         stream_id: config.stream_id,
                         sample_rate_hz: config.sample_rate_hz,
                         frame_ms: config.frame_ms,
                         mode: config.mode,
+                        ..Default::default()
                     })),
                     Ok(sip::SipCallAudioRequest {
                         request: Some(AudioRequest::Audio(frame)),
+                        ..
                     }) => respond(AudioResponse::Audio(frame)),
                     Ok(_) => continue,
                     Err(status) => Err(status),
@@ -324,6 +329,7 @@ impl Sip for FakeSip {
                 .send(respond(AudioResponse::Ended(sip::SipCallAudioEnded {
                     reason: sip::SipCallAudioEndReason::ClientClosed as i32,
                     detail: String::new(),
+                    ..Default::default()
                 })))
                 .await;
         });
@@ -369,6 +375,7 @@ async fn a_unary_call_round_trips_through_the_generated_client_and_server() {
         .sip_start_session(sip::SipStartSessionRequest {
             account_name: "sip-user-1@mydomain.com".to_string(),
             auto_answer_interval: 3,
+            ..Default::default()
         })
         .await
         .expect("SipStartSession must succeed")
@@ -395,6 +402,7 @@ async fn a_map_field_survives_a_real_grpc_hop() {
         .sip_start_call(sip::SipStartCallRequest {
             callee_id: "sip-user-2@mydomain.com".to_string(),
             headers: headers.clone(),
+            ..Default::default()
         })
         .await
         .expect("SipStartCall must succeed")
@@ -417,6 +425,7 @@ async fn a_server_error_reaches_the_client_as_its_status() {
         .sip_start_call(sip::SipStartCallRequest {
             callee_id: UNKNOWN_CALLEE.to_string(),
             headers: HashMap::new(),
+            ..Default::default()
         })
         .await
         .expect_err("SipStartCall must report the unknown callee");
@@ -543,6 +552,7 @@ async fn an_answering_machine_detection_result_round_trips() {
     let status = client
         .sip_report_answering_machine_detected(sip::SipReportAnsweringMachineDetectedRequest {
             amd_result: Some(amd_result.clone()),
+            ..Default::default()
         })
         .await
         .expect("SipReportAnsweringMachineDetected must succeed")
@@ -568,6 +578,7 @@ async fn the_call_scope_metadatum_reaches_the_server() {
         owner: sip::MediaControlOwner::Operator as i32,
         participants_present: false,
         warm_transfer_outcome: None,
+        ..Default::default()
     };
 
     let unscoped = client
@@ -600,6 +611,7 @@ async fn the_call_audio_stream_carries_both_directions() {
     let frame = sip::SipCallAudioFrame {
         pcm_s16le: vec![0x01, 0x00, 0xFF, 0x7F],
         sequence: 1,
+        ..Default::default()
     };
     let requests = vec![
         sip::SipCallAudioRequest {
@@ -610,12 +622,15 @@ async fn the_call_audio_stream_carries_both_directions() {
                 stream_id: "stream-1".to_string(),
                 ..Default::default()
             })),
+            ..Default::default()
         },
         sip::SipCallAudioRequest {
             request: Some(AudioRequest::Audio(frame.clone())),
+            ..Default::default()
         },
         sip::SipCallAudioRequest {
             request: Some(AudioRequest::AgentMuted(true)),
+            ..Default::default()
         },
     ];
 
@@ -641,11 +656,13 @@ async fn the_call_audio_stream_carries_both_directions() {
                 sample_rate_hz: 16_000,
                 frame_ms: 20,
                 mode: sip::SipCallAudioMode::Listen as i32,
+                ..Default::default()
             }),
             AudioResponse::Audio(frame),
             AudioResponse::Ended(sip::SipCallAudioEnded {
                 reason: sip::SipCallAudioEndReason::ClientClosed as i32,
                 detail: String::new(),
+                ..Default::default()
             }),
         ]
     );

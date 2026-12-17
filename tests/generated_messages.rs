@@ -131,6 +131,7 @@ fn decoding_skips_an_unknown_field() {
     let mut bytes = sip::SipStartSessionRequest {
         account_name: "sip-user-1@mydomain.com".to_string(),
         auto_answer_interval: 3,
+        ..Default::default()
     }
     .encode_to_vec();
     // tag 999, wire type 0 (varint), value 1
@@ -151,6 +152,7 @@ fn decoding_rejects_a_truncated_message() {
         password: "hunter2".to_string(),
         auth_username: "sip-user-1".to_string(),
         outbound_proxy: "my.outbound.proxy.com".to_string(),
+        ..Default::default()
     }
     .encode_to_vec();
     let truncated = &bytes[..bytes.len() - 1];
@@ -223,6 +225,7 @@ fn a_nested_and_repeated_message_round_trips() {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
 
     let parsed =
@@ -243,6 +246,7 @@ fn a_nested_and_repeated_message_round_trips() {
 fn a_repeated_bytes_field_keeps_its_element_boundaries() {
     let request = sip::SipPlayWavFilesRequest {
         wav_files: vec![vec![0x52, 0x49, 0x46, 0x46], vec![], vec![0xFF, 0x00, 0xFF]],
+        ..Default::default()
     };
 
     let parsed = sip::SipPlayWavFilesRequest::decode(request.encode_to_vec().as_slice()).unwrap();
@@ -280,7 +284,9 @@ fn a_oneof_keeps_the_variant_that_was_set() {
         request: Some(Request::Audio(sip::SipCallAudioFrame {
             pcm_s16le: vec![0x00, 0x80],
             sequence: 7,
+            ..Default::default()
         })),
+        ..Default::default()
     };
     let parsed = sip::SipCallAudioRequest::decode(frame.encode_to_vec().as_slice()).unwrap();
     assert_eq!(parsed, frame);
@@ -288,6 +294,7 @@ fn a_oneof_keeps_the_variant_that_was_set() {
     // A bool variant set to `false` is still SET: a oneof member has presence.
     let unmuted = sip::SipCallAudioRequest {
         request: Some(Request::AgentMuted(false)),
+        ..Default::default()
     };
     let bytes = unmuted.encode_to_vec();
     assert!(!bytes.is_empty(), "a set oneof member must reach the wire");
