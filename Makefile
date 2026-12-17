@@ -143,7 +143,7 @@ VERIFY_ATTEMPTS=20
 VERIFY_INTERVAL_S=30
 
 DEVOPS_ACCOUNT_GIT=ondewo-devops-accounts
-DEVOPS_ACCOUNT_REPO=git@bitbucket.org:ondewo/${DEVOPS_ACCOUNT_GIT}.git
+DEVOPS_ACCOUNT_REPO=git@ssh.bitbucket.org:ondewo/${DEVOPS_ACCOUNT_GIT}.git
 # Set by the ondewo-sip-api release driver to its single temporary clone: when it names an
 # existing directory, ondewo_release reads the credentials from there and neither clones nor
 # deletes it (the driver owns it). Unset, ondewo_release clones into a fresh `mktemp -d` OUTSIDE
